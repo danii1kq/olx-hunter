@@ -17,6 +17,7 @@ from rich.text import Text
 from .analysis import ask_model, cache_key, payload_for
 from .config import load_config
 from .listings import filter_reason, read_listings
+from .olx import collect
 from .storage import connect, reserve_attempt, save_item, start_run
 
 console = Console(highlight=False)
@@ -51,17 +52,28 @@ def scan_lock(path):
 
 def scan(args):
     config = load_config(args.config)
-    listings, errors = read_listings(args.input)
+    if not 1 <= args.limit <= 20:
+        raise ValueError("Лимит объявлений должен быть от 1 до 20")
     if args.ai:
         load_dotenv(dotenv_path=".env")
-        if not os.getenv("OPENCODE_API_KEY"):
-            raise ValueError("Добавьте OPENCODE_API_KEY в .env")
+        if not (os.getenv("LLM_API_KEY") or os.getenv("OPENCODE_API_KEY")):
+            raise ValueError("Добавьте LLM_API_KEY в .env")
     with scan_lock(args.db.parent / "scan.lock"), connect(args.db) as db:
         run_id = start_run(db, config)
         now = datetime.now(timezone.utc)
-        partial = errors > 0
+        partial = False
         stop_ai = False
         try:
+            if args.input:
+                listings, errors = read_listings(args.input)
+            else:
+                console.print("Получаю объявления OLX, между запросами выдерживается пауза.")
+                source = collect(config, args.limit)
+                listings, errors = source.listings, source.errors
+                if source.error:
+                    console.print(f"Источник OLX: {source.error}", markup=False)
+                    partial = True
+            partial = partial or errors > 0
             for listing in listings:
                 reason = filter_reason(listing, config, now)
                 listing_id = save_item(db, run_id, listing, reason)
@@ -185,7 +197,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     scan_parser = sub.add_parser("scan")
     scan_parser.add_argument("--config", type=Path, default=Path("config.local.toml"))
-    scan_parser.add_argument("--input", type=Path, required=True)
+    scan_parser.add_argument("--input", type=Path, help="Импортировать JSON вместо поиска на OLX")
+    scan_parser.add_argument("--limit", type=int, default=20, help="Число карточек OLX для подробного просмотра, от 1 до 20")
     scan_parser.add_argument("--ai", action="store_true")
     scan_parser.add_argument("--retry-failed", action="store_true", help="Разрешить повтор неопределённой или неудачной попытки")
     scan_parser.set_defaults(func=scan)
