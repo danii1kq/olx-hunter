@@ -24,7 +24,7 @@ def setup_input(tmp_path):
 
 def test_repeat_reuses_ai_and_retains_history(tmp_path, monkeypatch):
     config, source, db_path = setup_input(tmp_path)
-    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-key")
     calls = []
     def fake_model(payload, model):
         calls.append(payload)
@@ -45,7 +45,7 @@ def test_repeat_reuses_ai_and_retains_history(tmp_path, monkeypatch):
 
 def test_filters_stale_and_invalid_input(tmp_path, monkeypatch):
     config, source, db_path = setup_input(tmp_path)
-    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-key")
     data = json.loads(source.read_text(encoding="utf-8"))
     data[0]["published_at"] = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
     source.write_text(json.dumps(data), encoding="utf-8")
@@ -68,7 +68,7 @@ def test_changed_price_changes_cache_but_threshold_does_not(tmp_path):
 
 def test_failed_request_requires_explicit_retry(tmp_path, monkeypatch):
     config, source, db_path = setup_input(tmp_path)
-    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-key")
     calls = []
     def failing_model(*args):
         calls.append(1)
@@ -85,7 +85,7 @@ def test_failed_request_requires_explicit_retry(tmp_path, monkeypatch):
 
 def test_export_sanitizes_formulas(tmp_path, monkeypatch):
     config, source, db_path = setup_input(tmp_path)
-    monkeypatch.setenv("OPENCODE_API_KEY", "synthetic-key")
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-key")
     data = json.loads(source.read_text(encoding="utf-8"))
     data[0]["title"] = "=1+1"
     source.write_text(json.dumps(data), encoding="utf-8")
