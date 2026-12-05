@@ -1,0 +1,13 @@
+query = "ThinkPad T14"
+city = "Алматы"
+max_price_kzt = 200000
+max_age_hours = 72
+min_score = 8
+desired = ["16 ГБ оперативной памяти", "SSD от 512 ГБ"]
+red_flags = ["дефекты", "после ремонта", "перекупщик"]
+# reference_price_kzt = 230000
+
+[ai]
+model = "hy4-flash"
+max_per_run = 20
+max_per_day = 50

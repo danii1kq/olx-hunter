@@ -1,0 +1,11 @@
+[
+  {
+    "url": "https://www.olx.kz/d/obyavlenie/example-ID123.html",
+    "title": "ThinkPad T14",
+    "price_kzt": 170000,
+    "city": "Алматы",
+    "published_at": "2026-12-05T12:00:00+05:00",
+    "description": "Синтетический пример. 16 ГБ RAM, SSD 512 ГБ, есть следы износа.",
+    "attributes": {"ram_gb": 16, "ssd_gb": 512}
+  }
+]
