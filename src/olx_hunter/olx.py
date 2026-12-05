@@ -59,7 +59,7 @@ def matches_query(title: str, query: str) -> bool:
     return bool(words) and all(word in title_words for word in words)
 
 
-def collect(config, limit: int = 20) -> SearchResult:
+def collect(config, limit: int = 20, on_listing=None) -> SearchResult:
     result = SearchResult([])
     now = datetime.now(timezone.utc)
     search_url = "https://www.olx.kz/d/list/q-" + quote(config.query.strip().replace(" ", "-"), safe="-") + "/"
@@ -116,9 +116,11 @@ def collect(config, limit: int = 20) -> SearchResult:
                         location_parts = re.split(r"\s+-\s+", location_text, maxsplit=1)
                         city = location_parts[0].split(",", 1)[0].strip()
                         published = parse_date(location_parts[1], now) if len(location_parts) > 1 else None
+                        image = card.locator("img").first
+                        image_url = image.get_attribute("src") if image.count() else None
                         listing = Listing(url=urljoin("https://www.olx.kz", link.get_attribute("href")),
                                           title=title.inner_text(), price_kzt=parse_price(price.inner_text()),
-                                          city=city, published_at=published)
+                                          city=city, published_at=published, image_url=image_url)
                         if (listing.url not in seen and matches_query(listing.title, config.query)
                                 and filter_reason(listing, config, now) is None):
                             seen.add(listing.url)
@@ -144,6 +146,8 @@ def collect(config, limit: int = 20) -> SearchResult:
                     if price.count():
                         listing.price_kzt = parse_price(price.inner_text())
                     result.listings.append(listing)
+                    if on_listing:
+                        on_listing(listing)
             finally:
                 browser.close()
     except (PlaywrightError, ValueError) as exc:

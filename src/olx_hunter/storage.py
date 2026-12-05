@@ -10,6 +10,15 @@ def connect(path: Path) -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA journal_mode=WAL")
+    if db.execute("PRAGMA user_version").fetchone()[0] > 1:
+        db.close()
+        raise RuntimeError("Версия базы данных новее версии приложения")
+    existing = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='listings'").fetchone()
+    if existing and db.execute("PRAGMA user_version").fetchone()[0] == 0:
+        backup_path = path.with_name(path.name + ".pre-web.bak")
+        if not backup_path.exists():
+            with sqlite3.connect(backup_path) as backup:
+                db.backup(backup)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS listings (
             id INTEGER PRIMARY KEY, url TEXT NOT NULL UNIQUE,
@@ -34,6 +43,11 @@ def connect(path: Path) -> sqlite3.Connection:
             cache_key TEXT NOT NULL, started_at TEXT NOT NULL, outcome TEXT NOT NULL
         );
     """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(listings)")}
+    if "favorite" not in columns:
+        db.execute("ALTER TABLE listings ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+    db.execute("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("PRAGMA user_version=1")
     db.commit()
     return db
 

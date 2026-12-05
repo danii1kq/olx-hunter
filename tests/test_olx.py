@@ -19,5 +19,5 @@ def test_olx_dates_and_prices():
 def test_source_block_is_reported_as_partial(tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     config.write_text('query = "ThinkPad"\ncity = "Алматы"\nmax_price_kzt = 200000\n', encoding="utf-8")
-    monkeypatch.setattr("olx_hunter.cli.collect", lambda *_: SearchResult([], error="HTTP 403"))
+    monkeypatch.setattr("olx_hunter.cli.collect", lambda *_, **__: SearchResult([], error="HTTP 403"))
     assert main(["--db", str(tmp_path / "db.sqlite3"), "scan", "--config", str(config)]) == 1

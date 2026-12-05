@@ -16,6 +16,20 @@ class Listing(BaseModel):
     published_at: datetime | None = None
     description: str = Field(default="", max_length=20000)
     attributes: dict[str, str | int | float | bool | None] = Field(default_factory=dict)
+    image_url: str | None = None
+
+    @field_validator("image_url")
+    @classmethod
+    def valid_image_url(cls, value: str | None) -> str | None:
+        if not value:
+            return None
+        parts = urlsplit(value)
+        host = parts.hostname or ""
+        if parts.scheme != "https" or not (host == "olxcdn.com" or host.endswith(".olxcdn.com")):
+            return None
+        if parts.username or parts.password or parts.port not in (None, 443):
+            return None
+        return value
 
     @field_validator("url")
     @classmethod

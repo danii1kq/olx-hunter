@@ -1,7 +1,5 @@
 import argparse
-from contextlib import contextmanager
 import csv
-from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -9,45 +7,17 @@ import sys
 
 from dotenv import load_dotenv
 from pydantic import ValidationError
-import requests
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
-from .analysis import ask_model, cache_key, payload_for
+from .analysis import ask_model
 from .config import load_config
-from .listings import filter_reason, read_listings
 from .olx import collect
-from .storage import connect, reserve_attempt, save_item, start_run
+from .storage import connect
+from .service import run_scan
 
 console = Console(highlight=False)
-
-
-@contextmanager
-def scan_lock(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as file:
-        file.seek(0)
-        if sys.platform == "win32":
-            import msvcrt
-            try:
-                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
-            except OSError as exc:
-                raise ValueError("Уже выполняется другое сканирование") from exc
-        else:
-            import fcntl
-            try:
-                fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ValueError("Уже выполняется другое сканирование") from exc
-        try:
-            yield
-        finally:
-            if sys.platform == "win32":
-                file.seek(0)
-                msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(file.fileno(), fcntl.LOCK_UN)
 
 
 def scan(args):
@@ -58,77 +28,15 @@ def scan(args):
         load_dotenv(dotenv_path=".env")
         if not (os.getenv("LLM_API_KEY") or os.getenv("OPENCODE_API_KEY")):
             raise ValueError("Добавьте LLM_API_KEY в .env")
-    with scan_lock(args.db.parent / "scan.lock"), connect(args.db) as db:
-        run_id = start_run(db, config)
-        now = datetime.now(timezone.utc)
-        partial = False
-        stop_ai = False
-        try:
-            if args.input:
-                listings, errors = read_listings(args.input)
-            else:
-                console.print("Получаю объявления OLX, между запросами выдерживается пауза.")
-                source = collect(config, args.limit)
-                listings, errors = source.listings, source.errors
-                if source.error:
-                    console.print(f"Источник OLX: {source.error}", markup=False)
-                    partial = True
-            partial = partial or errors > 0
-            for listing in listings:
-                reason = filter_reason(listing, config, now)
-                listing_id = save_item(db, run_id, listing, reason)
-                if reason:
-                    continue
-                payload = payload_for(listing, config)
-                key = cache_key(payload, config.ai.model)
-                cached = db.execute("SELECT result FROM analyses WHERE cache_key=?", (key,)).fetchone()
-                result = cached[0] if cached else None
-                if not result and args.ai and not stop_ai:
-                    previous = db.execute("SELECT count(*) FROM attempts WHERE cache_key=?", (key,)).fetchone()[0]
-                    if previous and not args.retry_failed:
-                        reason = "retry_requires_confirmation"
-                        partial = True
-                        continue_processing = False
-                    elif previous >= 2:
-                        reason = "retry_limit"
-                        partial = True
-                        continue_processing = False
-                    else:
-                        continue_processing = True
-                    attempt = reserve_attempt(db, run_id, key, config.ai.max_per_run, config.ai.max_per_day) if continue_processing else None
-                    if attempt is None and continue_processing:
-                        reason = "ai_limit"
-                        partial = True
-                    elif attempt is not None:
-                        try:
-                            result = ask_model(payload, config.ai.model).model_dump_json()
-                        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError) as exc:
-                            reason = "ai_error"
-                            partial = True
-                            stop_ai = True
-                            status = exc.response.status_code if isinstance(exc, requests.HTTPError) and exc.response is not None else None
-                            console.print(f"Ошибка модели{f' HTTP {status}' if status else ''}. Запуск сохранён.")
-                        with db:
-                            db.execute("UPDATE attempts SET outcome=? WHERE id=?", ("success" if result else "failed", attempt))
-                            if result:
-                                db.execute("INSERT OR IGNORE INTO analyses VALUES(?,?)", (key, result))
-                if not result and not reason:
-                    reason = "ai_not_available" if stop_ai else "not_analyzed"
-                score = json.loads(result) if result else None
-                included = bool(score and score["score"] >= config.min_score and score["verdict"] == "inspect")
-                with db:
-                    db.execute("UPDATE run_items SET reason=?, result=?, included=? WHERE run_id=? AND listing_id=?",
-                               (reason, result, included, run_id, listing_id))
-            with db:
-                db.execute("UPDATE runs SET status=? WHERE id=?", ("partial" if partial else "completed", run_id))
-        except BaseException:
-            with db:
-                db.execute("UPDATE runs SET status='interrupted' WHERE id=?", (run_id,))
-            raise
-        console.print(f"Запуск {run_id}. Прочитано: {len(listings)}, ошибок карточек: {errors}.")
+    run_id, partial, processed, errors, message = run_scan(
+        config, args.db, args.input, args.limit, args.ai, args.retry_failed, collect, ask_model
+    )
+    if message:
+        console.print(message, markup=False)
+    console.print(f"Запуск {run_id}. Прочитано: {processed}, ошибок карточек: {errors}.")
+    with connect(args.db) as db:
         show_run(db, run_id, only_top=True)
-        return 1 if partial else 0
-
+    return 1 if partial else 0
 
 def show_run(db, run_id, only_top=False):
     run = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
