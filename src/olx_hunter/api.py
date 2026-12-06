@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 import csv
+from datetime import datetime, timezone
 import io
 import json
 import os
@@ -19,8 +20,8 @@ import tomli_w
 from .analysis import ask_model
 from .config import Config, load_config
 from .olx import collect
-from .service import run_scan, scan_lock
-from .storage import connect
+from .service import ScanBusy, prepare_database, resume_analysis, run_scan
+from .storage import connect, run_summaries
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -31,10 +32,13 @@ class SettingsUpdate(BaseModel):
     api_key: str | None = Field(default=None, max_length=1024)
 
 
-class ScanRequest(BaseModel):
+class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    limit: int = Field(default=20, ge=1, le=20)
     retry_failed: bool = False
+
+
+class ScanRequest(AnalysisRequest):
+    limit: int | None = Field(default=None, ge=1)
 
 
 class FavoriteUpdate(BaseModel):
@@ -49,7 +53,7 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
     dist = root / "frontend" / "dist"
     token = secrets.token_urlsafe(32)
     mutex = threading.Lock()
-    job = {"phase": "idle", "run_id": None, "processed": 0, "error": None}
+    job = {"phase": "idle", "run_id": None, "error": None}
 
     def key_present():
         values = dotenv_values(env_path) if env_path.exists() else {}
@@ -62,13 +66,7 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(app):
-        with connect(db_path) as db:
-            try:
-                with scan_lock(db_path.parent / "scan.lock"):
-                    with db:
-                        db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
-            except ValueError:
-                pass
+        prepare_database(db_path, recover=True)
         yield
 
     app = FastAPI(title="OLX Hunter", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
@@ -128,58 +126,120 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
                 db.execute("INSERT OR REPLACE INTO app_settings VALUES('setup_completed', '1')")
         return {"ok": True, "has_key": key_present()}
 
-    def worker(config, options):
-        try:
-            run_scan(config, db_path, None, options.limit, True, options.retry_failed,
-                     collect, ask_model, progress=update_job)
-        except Exception:
-            update_job(phase="failed", error="Не удалось выполнить поиск. Проверьте настройки и подключение.")
+    def start_job(work, run_id=None):
+        def worker():
+            try:
+                work()
+            except ScanBusy:
+                update_job(phase="failed", error="Уже выполняется другое сканирование.")
+            except Exception:
+                update_job(phase="failed", error="Не удалось завершить обработку. Проверьте историю запуска.")
+
+        with mutex:
+            if job["phase"] in {"starting", "searching", "analyzing"}:
+                raise HTTPException(409, "Поиск уже выполняется")
+            job.clear()
+            job.update(phase="starting", run_id=run_id, error=None)
+        threading.Thread(target=worker, daemon=True).start()
+        return {"started": True}
 
     @app.post("/api/scans", status_code=202)
     def start_scan(options: ScanRequest):
         if not config_path.exists() or not key_present():
             raise HTTPException(400, "Сначала завершите настройку")
         config = load_config(config_path)
-        with mutex:
-            if job["phase"] in {"starting", "searching", "analyzing"}:
-                raise HTTPException(409, "Поиск уже выполняется")
-            job.update(phase="starting", run_id=None, processed=0, error=None)
-        threading.Thread(target=worker, args=(config, options), daemon=True).start()
-        return {"started": True}
+        return start_job(lambda: run_scan(
+            config, db_path, None, options.limit, True, options.retry_failed,
+            collect, ask_model, progress=update_job,
+        ))
+
+    @app.post("/api/runs/{run_id}/resume-analysis", status_code=202)
+    def restart_analysis(run_id: int, options: AnalysisRequest):
+        if not key_present():
+            raise HTTPException(400, "Сначала укажите ключ модели")
+        with connect(db_path) as db:
+            rows = run_summaries(db, run_id=run_id, limit=1)
+        if not rows:
+            raise HTTPException(404, "Запуск не найден")
+        run = rows[0]
+        if not run["pending"]:
+            raise HTTPException(409, "В очереди этого запуска нет объявлений")
+        if run["pending"] == run["needs_retry"] and not options.retry_failed:
+            raise HTTPException(409, "Оставшиеся карточки требуют явного повтора")
+        retry_time = run["analysis_retry_at"]
+        if retry_time and datetime.fromisoformat(retry_time) > datetime.now(timezone.utc):
+            raise HTTPException(409, "Сервис модели ещё ограничивает запросы")
+        return start_job(lambda: resume_analysis(
+            db_path, run_id, options.retry_failed, ask_model, progress=update_job,
+        ), run_id)
 
     @app.get("/api/scans/current")
     def scan_status():
         with mutex:
-            return dict(job)
+            status = dict(job)
+        run = None
+        if status["run_id"] is not None or status["phase"] == "idle":
+            with connect(db_path) as db:
+                rows = run_summaries(db, run_id=status["run_id"], limit=1)
+            if rows:
+                run = rows[0]
+                status["run_id"] = run["id"]
+                if status["phase"] == "idle":
+                    status["phase"] = run["status"]
+        return {**status, "run": run, "processed": run["saved"] if run else 0}
 
     @app.get("/api/runs")
     def runs():
         with connect(db_path) as db:
-            rows = db.execute("SELECT id, started_at, status FROM runs ORDER BY id DESC LIMIT 100").fetchall()
-            return [dict(row) for row in rows]
+            return run_summaries(db)
 
     @app.get("/api/listings")
-    def listings(run_id: int | None = None):
+    def listings(run_id: int | None = None, favorites: bool = False, included: bool = False):
         with connect(db_path) as db:
-            rows = db.execute("""
-                SELECT i.*, l.favorite FROM run_items i JOIN listings l ON l.id=i.listing_id
-                WHERE (? IS NULL AND i.run_id=(SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=i.listing_id))
-                   OR i.run_id=? ORDER BY i.run_id DESC, i.listing_id DESC
-            """, (run_id, run_id)).fetchall()
-        return [{"id": row["listing_id"], "run_id": row["run_id"],
-                 "listing": json.loads(row["snapshot"]),
-                 "analysis": json.loads(row["result"]) if row["result"] else None,
-                 "reason": row["reason"], "included": bool(row["included"]),
-                 "favorite": bool(row["favorite"])} for row in rows]
+            if favorites:
+                rows = db.execute("""
+                    SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+                    FROM listings l JOIN run_items i ON l.id=i.listing_id
+                    WHERE l.favorite=1 AND i.run_id=(
+                        SELECT max(j.run_id) FROM run_items j WHERE j.listing_id=l.id
+                    ) ORDER BY i.run_id DESC, i.listing_id DESC
+                """).fetchall()
+            else:
+                if run_id is None:
+                    run_id = db.execute("SELECT max(id) FROM runs").fetchone()[0]
+                rows = db.execute("""
+                    SELECT i.listing_id, i.run_id, i.snapshot, i.result, i.reason, i.included, l.favorite, l.olx_id
+                    FROM run_items i JOIN listings l ON l.id=i.listing_id
+                    WHERE i.run_id=? AND (?=0 OR i.included=1) ORDER BY i.listing_id DESC
+                """, (run_id, included)).fetchall()
+        results = []
+        seen = set()
+        for row in rows:
+            identity = row["olx_id"] or row["listing_id"]
+            if favorites and identity in seen:
+                continue
+            seen.add(identity)
+            results.append({
+                "id": row["listing_id"], "run_id": row["run_id"],
+                "listing": json.loads(row["snapshot"]),
+                "analysis": json.loads(row["result"]) if row["result"] else None,
+                "reason": row["reason"], "included": bool(row["included"]),
+                "favorite": bool(row["favorite"]),
+            })
+        return results
 
     @app.put("/api/listings/{listing_id}/favorite")
     def favorite(listing_id: int, data: FavoriteUpdate):
         with connect(db_path) as db:
             with db:
-                cursor = db.execute("UPDATE listings SET favorite=? WHERE id=?", (int(data.favorite), listing_id))
-                if cursor.rowcount == 0:
+                updated = db.execute("""
+                    UPDATE listings SET favorite=?
+                    WHERE id=? OR olx_id=(SELECT olx_id FROM listings WHERE id=?)
+                    RETURNING id
+                """, (int(data.favorite), listing_id, listing_id)).fetchall()
+                if not updated:
                     raise HTTPException(404, "Объявление не найдено")
-        return {"favorite": data.favorite}
+        return {"favorite": data.favorite, "ids": [row["id"] for row in updated]}
 
     @app.get("/api/runs/{run_id}/export")
     def export(run_id: int):

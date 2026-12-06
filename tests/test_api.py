@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import threading
@@ -10,6 +10,7 @@ from olx_hunter.analysis import Analysis, ask_model
 from olx_hunter.api import create_app
 from olx_hunter.listings import Listing
 from olx_hunter.olx import SearchResult
+from olx_hunter.storage import BASE_SCHEMA, connect
 
 HOST = "http://127.0.0.1:8765"
 
@@ -130,3 +131,101 @@ def test_rejects_second_scan_and_recovers_invalid_config(tmp_path, monkeypatch):
             assert client.post("/api/scans", json={"limit": 1}, headers=headers).status_code == 409
         finally:
             release.set()
+
+
+def wait_for_run(client):
+    for _ in range(200):
+        state = client.get("/api/scans/current").json()
+        if state["phase"] in {"completed", "partial", "failed"}:
+            assert state["phase"] != "failed", state
+            return state["run"]
+        time.sleep(.01)
+    raise AssertionError("Analysis did not finish")
+
+
+def test_queue_survives_restart_and_uses_daily_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-secret")
+    collection_calls = []
+    analysis_calls = []
+
+    def collect(config, limit, on_listing):
+        collection_calls.append(limit)
+        for index in range(53):
+            on_listing(Listing(
+                url=f"https://www.olx.kz/d/obyavlenie/test-ID{index}.html", title=f"ThinkPad {index}",
+                city="Алматы", price_kzt=170000, published_at=datetime.now(timezone.utc),
+            ))
+        return SearchResult([])
+
+    def analyse(payload, model):
+        analysis_calls.append(payload["listing"]["title"])
+        return Analysis(score=8, summary="Проверить", pros=[], risks=[], verdict="inspect")
+
+    monkeypatch.setattr("olx_hunter.api.collect", collect)
+    monkeypatch.setattr("olx_hunter.api.ask_model", analyse)
+    with TestClient(create_app(tmp_path), base_url=HOST) as client:
+        headers = {"Origin": HOST, "X-Local-Token": client.get("/api/bootstrap").json()["token"]}
+        assert client.put("/api/settings", json={"config": settings()}, headers=headers).status_code == 200
+        assert client.post("/api/scans", json={}, headers=headers).status_code == 202
+        run = wait_for_run(client)
+        assert (run["saved"], run["analyzed"], run["pending"]) == (53, 20, 33)
+        assert run["collection_finished"]
+
+    with TestClient(create_app(tmp_path), base_url=HOST) as client:
+        headers = {"Origin": HOST, "X-Local-Token": client.get("/api/bootstrap").json()["token"]}
+        assert client.get("/api/scans/current").json()["run"]["pending"] == 33
+        resume_url = f"/api/runs/{run['id']}/resume-analysis"
+        for analyzed, pending in ((40, 13), (50, 3)):
+            assert client.post(resume_url, json={}, headers=headers).status_code == 202
+            state = wait_for_run(client)
+            assert (state["id"], state["analyzed"], state["pending"]) == (run["id"], analyzed, pending)
+        assert client.post(resume_url, json={}, headers=headers).status_code == 409
+        with connect(tmp_path / "data/hunter.sqlite3") as db, db:
+            yesterday = datetime.now(timezone.utc) - timedelta(days=1)
+            db.execute("UPDATE attempts SET started_at=?", (yesterday.isoformat(),))
+            db.execute("UPDATE runs SET analysis_retry_at=?", (yesterday.isoformat(),))
+        assert client.post(resume_url, json={}, headers=headers).status_code == 202
+        state = wait_for_run(client)
+        assert (state["analyzed"], state["pending"], state["status"]) == (53, 0, "completed")
+    assert collection_calls == [None]
+    assert len(set(analysis_calls)) == len(analysis_calls) == 53
+
+
+def test_legacy_favorites_and_history_survive_empty_search(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-secret")
+    data = tmp_path / "data"
+    data.mkdir()
+    path = data / "hunter.sqlite3"
+    urls = ["https://www.olx.kz/d/obyavlenie/thinkpad-IDa1.html",
+            "https://www.olx.kz/d/kk/obyavlenie/renamed-IDa1.html"]
+    with connect(path) as db, db:
+        for statement in BASE_SCHEMA:
+            db.execute(statement)
+        db.execute("ALTER TABLE listings ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0")
+        db.execute("PRAGMA user_version=1")
+        for index, url in enumerate(urls, 1):
+            db.execute("INSERT INTO listings VALUES(?,?,'a','a',?)", (index, url, index == 1))
+            db.execute("INSERT INTO runs VALUES(?,'2026-01-01','completed',?)", (index, json.dumps(settings())))
+            snapshot = {"url": url, "title": "ThinkPad", "price_kzt": 170000, "city": "Алматы"}
+            score = Analysis(score=8, summary="Проверить", pros=[], risks=[], verdict="inspect")
+            db.execute("INSERT INTO run_items VALUES(?,?,?,NULL,?,1)",
+                       (index, index, json.dumps(snapshot), score.model_dump_json()))
+    monkeypatch.setattr("olx_hunter.api.collect", lambda *_args, **_kwargs: SearchResult([]))
+    with TestClient(create_app(tmp_path), base_url=HOST) as client:
+        headers = {"Origin": HOST, "X-Local-Token": client.get("/api/bootstrap").json()["token"]}
+        assert client.put("/api/settings", json={"config": settings()}, headers=headers).status_code == 200
+        assert client.post("/api/scans", json={}, headers=headers).status_code == 202
+        assert wait_for_run(client)["saved"] == 0
+        assert client.get("/api/listings").json() == []
+        assert len(client.get("/api/listings?run_id=1").json()) == 1
+        assert len(client.get("/api/listings?run_id=2").json()) == 1
+        assert [item["id"] for item in client.get("/api/listings?favorites=true").json()] == [2]
+        assert client.get("/api/runs/1/export").content.count(b"ThinkPad") == 1
+        with connect(path) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            assert client.get("/api/listings?run_id=1").status_code == 200
+            writer.rollback()
+        updated = client.put("/api/listings/2/favorite", json={"favorite": False}, headers=headers)
+        assert set(updated.json()["ids"]) == {1, 2}
+        assert client.get("/api/listings?favorites=true").json() == []
+    assert (data / "hunter.sqlite3.pre-queue.bak").exists()

@@ -1,12 +1,17 @@
 from datetime import datetime, timedelta, timezone
 import json
-from pathlib import Path
 import sqlite3
+from threading import Event
+
+import requests
 
 from olx_hunter.analysis import Analysis, cache_key, payload_for
 from olx_hunter.cli import main
-from olx_hunter.config import load_config
+from olx_hunter.config import Config, load_config
 from olx_hunter.listings import Listing
+from olx_hunter.olx import SearchResult
+from olx_hunter.service import resume_analysis, run_scan
+from olx_hunter.storage import connect
 
 
 def setup_input(tmp_path):
@@ -96,3 +101,70 @@ def test_export_sanitizes_formulas(tmp_path, monkeypatch):
     assert main(["--db", str(db_path), "export", "--run-id", "1", "--output", str(output)]) == 0
     assert '"\'=1+1"' in output.read_text(encoding="utf-8-sig")
     assert '"\'+formula"' in output.read_text(encoding="utf-8-sig")
+
+
+def pipeline_config():
+    return Config(query="ThinkPad", city="Алматы", max_price_kzt=200000)
+
+
+def sample(index):
+    return Listing(
+        url=f"https://www.olx.kz/d/obyavlenie/example-ID{index}.html",
+        title=f"ThinkPad {index}", price_kzt=170000, city="Алматы",
+        published_at=datetime.now(timezone.utc),
+    )
+
+
+def good_result():
+    return Analysis(score=8, summary="Проверить", pros=[], risks=[], verdict="inspect")
+
+
+def test_browser_saves_second_card_while_first_is_analyzed(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    analysis_started, second_saved = Event(), Event()
+
+    def collect(config, limit, on_listing):
+        try:
+            on_listing(sample(1))
+            assert analysis_started.wait(2)
+            on_listing(sample(2))
+            with connect(db_path) as db:
+                assert db.execute("SELECT count(*) FROM run_items").fetchone()[0] == 2
+            return SearchResult([])
+        finally:
+            second_saved.set()
+
+    def analyse(payload, model):
+        analysis_started.set()
+        assert second_saved.wait(2)
+        if payload["listing"]["title"] == "ThinkPad 1":
+            raise ValueError("invalid response")
+        return good_result()
+
+    _, partial, *_ = run_scan(pipeline_config(), db_path, None, None, True, False, collect, analyse)
+    assert partial
+    with connect(db_path) as db:
+        rows = db.execute("SELECT reason, included FROM run_items ORDER BY listing_id").fetchall()
+        assert [tuple(row) for row in rows] == [("retry_requires_confirmation", 0), (None, 1)]
+
+
+def test_authentication_failures_do_not_exhaust_card_attempts(tmp_path):
+    path = tmp_path / "db.sqlite3"
+
+    def collect(config, limit, on_listing):
+        on_listing(sample(1))
+        on_listing(sample(2))
+        return SearchResult([])
+
+    def rejected(payload, model):
+        response = requests.Response()
+        response.status_code = 401
+        raise requests.HTTPError(response=response)
+
+    run_id, partial, saved, *_ = run_scan(pipeline_config(), path, None, None, True, False, collect, rejected)
+    assert partial and saved == 2
+    assert resume_analysis(path, run_id, False, rejected)[0]
+    assert not resume_analysis(path, run_id, False, lambda *_: good_result())[0]
+    with connect(path) as db:
+        assert db.execute("SELECT count(*) FROM run_items WHERE result IS NOT NULL").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM attempts WHERE outcome='auth_rejected'").fetchone()[0] == 2

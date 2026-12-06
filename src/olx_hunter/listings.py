@@ -7,6 +7,11 @@ from urllib.parse import urlsplit, urlunsplit
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+def olx_id(url: str) -> str | None:
+    match = re.search(r"-ID([A-Za-z0-9]+)\.html$", urlsplit(url).path)
+    return match[1] if match else None
+
+
 class Listing(BaseModel):
     model_config = ConfigDict(extra="ignore", str_strip_whitespace=True)
     url: str
@@ -64,25 +69,31 @@ def read_listings(path: Path) -> tuple[list[Listing], int]:
         except (ValueError, TypeError):
             errors += 1
             continue
-        if listing.url not in seen:
-            seen.add(listing.url)
+        identity = olx_id(listing.url) or listing.url
+        if identity not in seen:
+            seen.add(identity)
             result.append(listing)
     return result, errors
 
 
-def filter_reason(listing: Listing, config, now: datetime) -> str | None:
+def filter_reason(listing: Listing, config, now: datetime, *, since: datetime | None = None,
+                  allow_unknown: bool = False) -> str | None:
+    if listing.price_kzt is not None and listing.price_kzt > config.max_price_kzt:
+        return "price_above_limit"
+    if listing.city and listing.city.casefold() != config.city.casefold():
+        return "wrong_city"
+    if listing.published_at is not None:
+        earliest = (since or now) - timedelta(hours=config.max_age_hours)
+        if not earliest <= listing.published_at <= now:
+            return "outside_age_window"
+    if allow_unknown:
+        return None
     if listing.price_kzt is None:
         return "unknown_price"
-    if listing.price_kzt > config.max_price_kzt:
-        return "price_above_limit"
     if not listing.city:
         return "unknown_city"
-    if listing.city.casefold() != config.city.casefold():
-        return "wrong_city"
     if listing.published_at is None:
         return "unknown_date"
-    if not now - timedelta(hours=config.max_age_hours) <= listing.published_at <= now:
-        return "outside_age_window"
     return None
 
 

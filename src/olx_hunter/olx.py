@@ -4,12 +4,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
 import time
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urldefrag, urljoin, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout, sync_playwright
-from pydantic import ValidationError
 
-from .listings import Listing, filter_reason
+from .listings import Listing, filter_reason, olx_id
 
 OLX_TIMEZONE = timezone(timedelta(hours=5))
 MONTHS = {
@@ -24,6 +23,7 @@ class SearchResult:
     listings: list[Listing]
     errors: int = 0
     error: str | None = None
+    limited: bool = False
 
 
 def parse_date(text: str, now: datetime) -> datetime | None:
@@ -58,14 +58,71 @@ def matches_query(title: str, query: str) -> bool:
     title_words = set(re.findall(r"[^\W_]+", title.casefold()))
     return bool(words) and all(word in title_words for word in words)
 
+class NavigationError(Exception):
+    pass
 
-def collect(config, limit: int = 20, on_listing=None) -> SearchResult:
+
+class UnavailableListing(NavigationError):
+    pass
+
+
+SEARCH_READY = """() => document.querySelector('[data-cy="l-card"]') ||
+    /ничего не найдено|не найдено объявлений|нет объявлений|похожие объявления не найдены/i
+        .test(document.body?.innerText || '')"""
+
+READ_SEARCH = """() => {
+    const text = (card, selector) => card.querySelector(selector)?.innerText ?? '';
+    const forward = document.querySelector('a[data-testid="pagination-forward"]');
+    return {
+        next: forward?.getAttribute('aria-disabled') === 'true' ? null : forward?.getAttribute('href'),
+        cards: Array.from(document.querySelectorAll('[data-cy="l-card"]'), card => ({
+            href: card.querySelector('a[href*="/obyavlenie/"]')?.getAttribute('href'),
+            title: text(card, '[data-testid="ad-card-title"]'),
+            price: text(card, '[data-testid="ad-price"]'),
+            location: text(card, '[data-testid="location-date"]'),
+            image: card.querySelector('img')?.getAttribute('src'),
+        })),
+    };
+}"""
+
+READ_DETAIL = """() => {
+    const text = (selector) => document.querySelector(selector)?.innerText ?? null;
+    return {
+        description: text('[data-cy="ad_description"]'),
+        parameters: text('[data-testid="ad-parameters-container"]'),
+        published: text('[data-cy="ad-posted-at"]'),
+        price: text('[data-testid="ad-price-container"]'),
+        blocked: /captcha|access denied|проверка безопасности/i.test(document.title),
+    };
+}"""
+
+
+def _public_url(url):
+    parts = urlsplit(url)
+    return (parts.scheme == "https" and parts.netloc in {"www.olx.kz", "olx.kz"})
+
+
+def _listing_from_card(card, base_url, observed_at):
+    url = urljoin(base_url, card["href"])
+    if not _public_url(url) or not re.fullmatch(r"/(?:d/)?(?:kk/)?obyavlenie/[^/]+\.html", urlsplit(url).path):
+        return None
+    location = re.split(r"\s+-\s+", card["location"], maxsplit=1)
+    return Listing(
+        url=url, title=card["title"], price_kzt=parse_price(card["price"]),
+        city=location[0].split(",", 1)[0].strip() or None,
+        published_at=parse_date(location[1], observed_at) if len(location) > 1 else None,
+        image_url=card["image"],
+    )
+
+
+def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
     result = SearchResult([])
-    now = datetime.now(timezone.utc)
-    search_url = "https://www.olx.kz/d/list/q-" + quote(config.query.strip().replace(" ", "-"), safe="-") + "/"
+    started_at = datetime.now(timezone.utc)
+    query = "-".join(config.query.split())
+    search_url = "https://www.olx.kz/d/list/q-" + quote(query, safe="-") + "/"
     last_navigation = 0.0
 
-    def navigate(page, url):
+    def navigate(page, url, *, detail=False):
         nonlocal last_navigation
         for attempt in range(3):
             delay = (3 if attempt < 2 else 6) - (time.monotonic() - last_navigation)
@@ -74,82 +131,105 @@ def collect(config, limit: int = 20, on_listing=None) -> SearchResult:
             last_navigation = time.monotonic()
             try:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                if response and response.status >= 500 and attempt < 2:
+                    continue
+                break
             except PlaywrightTimeout:
                 if attempt == 2:
                     raise
-                continue
-            if response is None:
-                raise ValueError("OLX не вернул ответ")
-            if response.status in (401, 403, 429):
-                raise ValueError(f"OLX ограничил доступ (HTTP {response.status})")
-            if response.status >= 500 and attempt < 2:
-                continue
-            if response.status >= 400:
-                raise ValueError(f"OLX вернул HTTP {response.status}")
-            return
+        if response is None or not _public_url(page.url):
+            raise NavigationError("OLX не вернул страницу по ожидаемому адресу.")
+        if response.status in (401, 403, 429):
+            raise NavigationError(f"OLX ограничил доступ (HTTP {response.status}).")
+        if detail and response.status in (404, 410):
+            raise UnavailableListing()
+        if response.status >= 400:
+            raise NavigationError(f"OLX вернул HTTP {response.status}.")
+
+    visited = set()
+    seen = set()
+    selected = 0
+
+    def store(listing, reason=None):
+        if on_listing is None:
+            result.listings.append(listing)
+        else:
+            on_listing(listing, reason)
 
     try:
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             try:
                 page = browser.new_page(locale="ru-RU")
-                navigate(page, search_url)
-                page.wait_for_timeout(1500)
-                cards = page.locator('[data-cy="l-card"]')
-                if cards.count() == 0:
-                    body = page.locator("body").inner_text().casefold()
-                    if "ничего не найдено" not in body and "не найдено объявлений" not in body:
-                        raise ValueError("OLX не показал карточки. Возможно, страница изменилась или доступ ограничен")
-                candidates = []
-                seen = set()
-                for index in range(min(cards.count(), 100)):
-                    card = cards.nth(index)
+                while search_url:
+                    if search_url in visited:
+                        raise NavigationError("OLX повторил ссылку на страницу выдачи.")
+                    visited.add(search_url)
+                    navigate(page, search_url)
                     try:
-                        link = card.locator('a[href*="/obyavlenie/"]').first
-                        title = card.locator('[data-testid="ad-card-title"]').first
-                        price = card.locator('[data-testid="ad-price"]').first
-                        location = card.locator('[data-testid="location-date"]').first
-                        if not (link.count() and title.count() and price.count() and location.count()):
+                        page.wait_for_function(SEARCH_READY, timeout=5000)
+                    except PlaywrightTimeout as exc:
+                        raise NavigationError("OLX не показал карточки или известный пустой результат.") from exc
+                    observed_at = datetime.now(timezone.utc)
+                    search = page.evaluate(READ_SEARCH)
+                    base_url = page.url
+                    next_url = urldefrag(urljoin(base_url, search["next"])).url if search["next"] else None
+                    for card in search["cards"]:
+                        if not card["href"] or not card["title"]:
                             result.errors += 1
                             continue
-                        location_text = location.inner_text()
-                        location_parts = re.split(r"\s+-\s+", location_text, maxsplit=1)
-                        city = location_parts[0].split(",", 1)[0].strip()
-                        published = parse_date(location_parts[1], now) if len(location_parts) > 1 else None
-                        image = card.locator("img").first
-                        image_url = image.get_attribute("src") if image.count() else None
-                        listing = Listing(url=urljoin("https://www.olx.kz", link.get_attribute("href")),
-                                          title=title.inner_text(), price_kzt=parse_price(price.inner_text()),
-                                          city=city, published_at=published, image_url=image_url)
-                        if (listing.url not in seen and matches_query(listing.title, config.query)
-                                and filter_reason(listing, config, now) is None):
-                            seen.add(listing.url)
-                            candidates.append(listing)
-                            if len(candidates) >= limit:
-                                break
-                    except (PlaywrightError, ValidationError, ValueError, TypeError):
-                        result.errors += 1
-                for listing in candidates:
-                    navigate(page, listing.url)
-                    description = page.locator('[data-cy="ad_description"]').first
-                    if not description.count():
-                        result.errors += 1
-                        continue
-                    details = page.locator('[data-testid="ad-parameters-container"]').first
-                    published = page.locator('[data-cy="ad-posted-at"]').first
-                    price = page.locator('[data-testid="ad-price-container"]').first
-                    listing.description = description.inner_text()[:20000]
-                    if details.count():
-                        listing.attributes = {"parameters": details.inner_text()[:3000]}
-                    if published.count():
-                        listing.published_at = parse_date(published.inner_text(), now)
-                    if price.count():
-                        listing.price_kzt = parse_price(price.inner_text())
-                    result.listings.append(listing)
-                    if on_listing:
-                        on_listing(listing)
+                        if not matches_query(card["title"], config.query):
+                            continue
+                        try:
+                            listing = _listing_from_card(card, base_url, observed_at)
+                        except (ValueError, TypeError):
+                            result.errors += 1
+                            continue
+                        if listing is None:
+                            result.errors += 1
+                            continue
+                        identity = olx_id(listing.url) or listing.url
+                        if identity in seen or filter_reason(
+                            listing, config, observed_at, since=started_at, allow_unknown=True
+                        ):
+                            continue
+                        seen.add(identity)
+                        try:
+                            navigate(page, listing.url, detail=True)
+                        except UnavailableListing:
+                            continue
+
+                        details = page.evaluate(READ_DETAIL)
+                        if details["blocked"]:
+                            raise NavigationError("OLX показал страницу ограничения доступа.")
+                        if all(details[field] is None for field in ("description", "published", "price", "parameters")):
+                            result.errors += 1
+                            store(listing, "detail_unavailable")
+                        else:
+                            updates = {"description": (details["description"] or "")[:20000]}
+                            if details["parameters"]:
+                                updates["attributes"] = {"parameters": details["parameters"][:3000]}
+                            if details["published"] is not None:
+                                updated_date = parse_date(details["published"], datetime.now(timezone.utc))
+                                if updated_date is not None:
+                                    updates["published_at"] = updated_date
+                            if details["price"] is not None:
+                                updates["price_kzt"] = parse_price(details["price"])
+                            listing = listing.model_copy(update=updates)
+                            if filter_reason(listing, config, datetime.now(timezone.utc), since=started_at):
+                                continue
+                            store(listing)
+                        selected += 1
+                        if limit is not None and selected >= limit:
+                            result.limited = True
+                            return result
+                    if next_url and (not _public_url(next_url) or urlsplit(next_url).path != urlsplit(base_url).path):
+                        raise NavigationError("OLX указал неожиданный адрес следующей страницы.")
+                    search_url = next_url
             finally:
                 browser.close()
-    except (PlaywrightError, ValueError) as exc:
-        result.error = str(exc).splitlines()[0]
+    except NavigationError as exc:
+        result.error = str(exc)
+    except PlaywrightError:
+        result.error = "Браузер не смог загрузить страницу OLX."
     return result

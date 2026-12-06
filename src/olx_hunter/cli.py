@@ -15,19 +15,23 @@ from .analysis import ask_model
 from .config import load_config
 from .olx import collect
 from .storage import connect
-from .service import run_scan
+from .service import prepare_database, resume_analysis, run_scan
 
 console = Console(highlight=False)
 
 
+def require_model_key():
+    load_dotenv(dotenv_path=".env")
+    if not (os.getenv("LLM_API_KEY") or os.getenv("OPENCODE_API_KEY")):
+        raise ValueError("Добавьте LLM_API_KEY в .env")
+
+
 def scan(args):
     config = load_config(args.config)
-    if not 1 <= args.limit <= 20:
-        raise ValueError("Лимит объявлений должен быть от 1 до 20")
+    if args.limit is not None and args.limit < 1:
+        raise ValueError("Лимит объявлений должен быть положительным")
     if args.ai:
-        load_dotenv(dotenv_path=".env")
-        if not (os.getenv("LLM_API_KEY") or os.getenv("OPENCODE_API_KEY")):
-            raise ValueError("Добавьте LLM_API_KEY в .env")
+        require_model_key()
     run_id, partial, processed, errors, message = run_scan(
         config, args.db, args.input, args.limit, args.ai, args.retry_failed, collect, ask_model
     )
@@ -37,6 +41,18 @@ def scan(args):
     with connect(args.db) as db:
         show_run(db, run_id, only_top=True)
     return 1 if partial else 0
+
+
+def resume(args):
+    require_model_key()
+    prepare_database(args.db)
+    partial, message = resume_analysis(args.db, args.run_id, args.retry_failed, ask_model)
+    if message:
+        console.print(message, markup=False)
+    with connect(args.db) as db:
+        show_run(db, args.run_id, only_top=True)
+    return 1 if partial else 0
+
 
 def show_run(db, run_id, only_top=False):
     run = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
@@ -70,6 +86,7 @@ def show_run(db, run_id, only_top=False):
 
 
 def history(args):
+    prepare_database(args.db)
     with connect(args.db) as db:
         if args.run_id:
             show_run(db, args.run_id)
@@ -80,6 +97,7 @@ def history(args):
 
 
 def export(args):
+    prepare_database(args.db)
     with connect(args.db) as db:
         if not db.execute("SELECT 1 FROM runs WHERE id=?", (args.run_id,)).fetchone():
             raise ValueError("Запуск не найден")
@@ -106,10 +124,14 @@ def main(argv=None):
     scan_parser = sub.add_parser("scan")
     scan_parser.add_argument("--config", type=Path, default=Path("config.local.toml"))
     scan_parser.add_argument("--input", type=Path, help="Импортировать JSON вместо поиска на OLX")
-    scan_parser.add_argument("--limit", type=int, default=20, help="Число карточек OLX для подробного просмотра, от 1 до 20")
+    scan_parser.add_argument("--limit", type=int, help="Ограничить число карточек OLX для проверки")
     scan_parser.add_argument("--ai", action="store_true")
     scan_parser.add_argument("--retry-failed", action="store_true", help="Разрешить повтор неопределённой или неудачной попытки")
     scan_parser.set_defaults(func=scan)
+    resume_parser = sub.add_parser("resume", help="Продолжить анализ сохранённых объявлений")
+    resume_parser.add_argument("--run-id", type=int, required=True)
+    resume_parser.add_argument("--retry-failed", action="store_true")
+    resume_parser.set_defaults(func=resume)
     history_parser = sub.add_parser("history")
     history_parser.add_argument("--run-id", type=int)
     history_parser.set_defaults(func=history)

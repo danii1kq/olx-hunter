@@ -12,6 +12,8 @@
 *.sqlite-*
 *.sqlite3
 *.sqlite3-*
+*.pre-queue.bak*
+*.pre-web.bak*
 *.log
 
 # Python environment and generated files
