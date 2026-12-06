@@ -20,8 +20,22 @@ export type Listing = {
   reason: string | null
 }
 
-export type Run = { id: number; started_at: string; status: string }
-export type Job = { phase: string; run_id: number | null; processed: number; error: string | null }
+export type Run = {
+  id: number
+  started_at: string
+  status: string
+  profile: Pick<Config, "query" | "city" | "max_price_kzt" | "min_score">
+  saved: number
+  analyzed: number
+  included: number
+  pending: number
+  needs_retry: number
+  collection_finished: boolean
+  collection_error: string | null
+  analysis_error: string | null
+  analysis_retry_at: string | null
+}
+export type Job = { phase: string; run_id: number | null; run: Run | null; processed: number; error: string | null }
 export type Bootstrap = { token: string; setup_completed: boolean; has_key: boolean; config: Config | null }
 
 export const defaultConfig: Config = {
