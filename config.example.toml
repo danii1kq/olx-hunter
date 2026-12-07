@@ -6,8 +6,16 @@ min_score = 8
 desired = ["16 ГБ оперативной памяти", "SSD от 512 ГБ"]
 red_flags = ["дефекты", "после ремонта", "перекупщик"]
 # reference_price_kzt = 230000
+# Пауза между переходами по OLX и пределы обхода выдачи.
+request_delay_seconds = 1.0
+max_pages = 10
+max_navigations = 60
+# Пауза между проверками в фоновом режиме наблюдения.
+watch_interval_seconds = 120
 
 [ai]
 model = "hy4-flash"
 max_per_run = 20
 max_per_day = 50
+# Сколько запросов к модели выполнять одновременно.
+workers = 3
