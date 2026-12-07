@@ -91,3 +91,22 @@ def test_collect_keeps_first_page_when_next_page_is_blocked(monkeypatch):
     result = olx.collect(Config(query="ThinkPad", city="Алматы", max_price_kzt=200000))
     assert "HTTP 403" in result.error
     assert len(result.listings) == 8
+
+
+def test_collect_respects_page_limit(monkeypatch):
+    navigations = mock_olx(monkeypatch)
+    result = olx.collect(Config(query="ThinkPad", city="Алматы", max_price_kzt=200000, max_pages=1))
+    assert result.limited and result.error is None
+    assert sum("/list/" in url for url in navigations) == 1
+
+
+def test_known_listings_skip_detail_pages(monkeypatch):
+    navigations = mock_olx(monkeypatch)
+    listings = []
+    olx.collect(
+        Config(query="ThinkPad", city="Алматы", max_price_kzt=200000),
+        on_listing=lambda listing, _: listings.append(listing.title),
+        known={"1"},
+    )
+    assert "ThinkPad 1" not in listings
+    assert not any("ID1.html" in url for url in navigations)

@@ -115,17 +115,25 @@ def _listing_from_card(card, base_url, observed_at):
     )
 
 
-def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
+def collect(config, limit: int | None = None, on_listing=None, known=None,
+            cancelled=None) -> SearchResult:
     result = SearchResult([])
     started_at = datetime.now(timezone.utc)
     query = "-".join(config.query.split())
     search_url = "https://www.olx.kz/d/list/q-" + quote(query, safe="-") + "/"
     last_navigation = 0.0
+    navigations = 0
+    pages = 0
 
     def navigate(page, url, *, detail=False):
-        nonlocal last_navigation
+        nonlocal last_navigation, navigations
+        if navigations >= config.max_navigations:
+            raise NavigationError("Достигнут предел переходов по OLX.")
+        navigations += 1
+        response = None
         for attempt in range(3):
-            delay = (3 if attempt < 2 else 6) - (time.monotonic() - last_navigation)
+            pause = max(config.request_delay_seconds, 0.5) + (0 if attempt == 0 else 3 * attempt)
+            delay = pause - (time.monotonic() - last_navigation)
             if delay > 0:
                 time.sleep(delay)
             last_navigation = time.monotonic()
@@ -148,7 +156,11 @@ def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
 
     visited = set()
     seen = set()
+    known = known or set()
     selected = 0
+
+    def stopped():
+        return cancelled is not None and cancelled.is_set()
 
     def store(listing, reason=None):
         if on_listing is None:
@@ -161,10 +173,17 @@ def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
             browser = playwright.chromium.launch(headless=True)
             try:
                 page = browser.new_page(locale="ru-RU")
-                while search_url:
+                page.route(
+                    "**/*",
+                    lambda route: route.abort()
+                    if route.request.resource_type in {"image", "media", "font"}
+                    else route.continue_(),
+                )
+                while search_url and not stopped():
                     if search_url in visited:
                         raise NavigationError("OLX повторил ссылку на страницу выдачи.")
                     visited.add(search_url)
+                    pages += 1
                     navigate(page, search_url)
                     try:
                         page.wait_for_function(SEARCH_READY, timeout=5000)
@@ -175,6 +194,8 @@ def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
                     base_url = page.url
                     next_url = urldefrag(urljoin(base_url, search["next"])).url if search["next"] else None
                     for card in search["cards"]:
+                        if stopped():
+                            break
                         if not card["href"] or not card["title"]:
                             result.errors += 1
                             continue
@@ -194,6 +215,8 @@ def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
                         ):
                             continue
                         seen.add(identity)
+                        if identity in known:
+                            continue
                         try:
                             navigate(page, listing.url, detail=True)
                         except UnavailableListing:
@@ -223,9 +246,14 @@ def collect(config, limit: int | None = None, on_listing=None) -> SearchResult:
                         if limit is not None and selected >= limit:
                             result.limited = True
                             return result
+                    if stopped():
+                        break
                     if next_url and (not _public_url(next_url) or urlsplit(next_url).path != urlsplit(base_url).path):
                         raise NavigationError("OLX указал неожиданный адрес следующей страницы.")
                     search_url = next_url
+                    if search_url and pages >= config.max_pages:
+                        result.limited = True
+                        break
             finally:
                 browser.close()
     except NavigationError as exc:
