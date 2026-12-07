@@ -133,6 +133,30 @@ def test_rejects_second_scan_and_recovers_invalid_config(tmp_path, monkeypatch):
             release.set()
 
 
+def test_watch_starts_in_background_and_stops(tmp_path, monkeypatch):
+    monkeypatch.setenv("LLM_API_KEY", "synthetic-secret")
+    monkeypatch.setattr("olx_hunter.api.collect", lambda *_args, **_kwargs: SearchResult([]))
+    with TestClient(create_app(tmp_path), base_url=HOST) as client:
+        headers = {"Origin": HOST, "X-Local-Token": client.get("/api/bootstrap").json()["token"]}
+        assert client.post("/api/watch/stop", headers=headers).status_code == 409
+        assert client.put("/api/settings", json={"config": settings()}, headers=headers).status_code == 200
+        assert client.post("/api/watch", json={}, headers=headers).status_code == 202
+        for _ in range(200):
+            state = client.get("/api/scans/current").json()
+            if state["phase"] == "watching":
+                break
+            time.sleep(.01)
+        assert state["phase"] == "watching" and state["watch"]
+        assert client.post("/api/watch", json={}, headers=headers).status_code == 409
+        assert client.post("/api/watch/stop", headers=headers).status_code == 200
+        for _ in range(200):
+            state = client.get("/api/scans/current").json()
+            if state["phase"] == "completed":
+                break
+            time.sleep(.01)
+        assert state["phase"] == "completed" and not state["watch"]
+
+
 def wait_for_run(client):
     for _ in range(200):
         state = client.get("/api/scans/current").json()

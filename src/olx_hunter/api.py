@@ -20,10 +20,11 @@ import tomli_w
 from .analysis import ask_model
 from .config import Config, load_config
 from .olx import collect
-from .service import ScanBusy, prepare_database, resume_analysis, run_scan
+from .service import ScanBusy, prepare_database, resume_analysis, run_scan, run_watch
 from .storage import connect, run_summaries
 
 ROOT = Path(__file__).resolve().parents[2]
+ACTIVE_PHASES = {"starting", "searching", "analyzing", "watching"}
 
 
 class SettingsUpdate(BaseModel):
@@ -41,6 +42,11 @@ class ScanRequest(AnalysisRequest):
     limit: int | None = Field(default=None, ge=1)
 
 
+class WatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    interval_seconds: int | None = Field(default=None, ge=15, le=3600)
+
+
 class FavoriteUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     favorite: bool
@@ -53,7 +59,8 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
     dist = root / "frontend" / "dist"
     token = secrets.token_urlsafe(32)
     mutex = threading.Lock()
-    job = {"phase": "idle", "run_id": None, "error": None}
+    job = {"phase": "idle", "run_id": None, "error": None, "watch": False}
+    watch_stop = {"event": None}
 
     def key_present():
         values = dotenv_values(env_path) if env_path.exists() else {}
@@ -126,20 +133,20 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
                 db.execute("INSERT OR REPLACE INTO app_settings VALUES('setup_completed', '1')")
         return {"ok": True, "has_key": key_present()}
 
-    def start_job(work, run_id=None):
+    def start_job(work, run_id=None, watch=False):
         def worker():
             try:
                 work()
             except ScanBusy:
-                update_job(phase="failed", error="Уже выполняется другое сканирование.")
+                update_job(phase="failed", error="Уже выполняется другое сканирование.", watch=False)
             except Exception:
-                update_job(phase="failed", error="Не удалось завершить обработку. Проверьте историю запуска.")
+                update_job(phase="failed", error="Не удалось завершить обработку. Проверьте историю запуска.", watch=False)
 
         with mutex:
-            if job["phase"] in {"starting", "searching", "analyzing"}:
+            if job["phase"] in ACTIVE_PHASES:
                 raise HTTPException(409, "Поиск уже выполняется")
             job.clear()
-            job.update(phase="starting", run_id=run_id, error=None)
+            job.update(phase="starting", run_id=run_id, error=None, watch=watch)
         threading.Thread(target=worker, daemon=True).start()
         return {"started": True}
 
@@ -152,6 +159,35 @@ def create_app(root: Path = ROOT, host: str = "127.0.0.1:8765") -> FastAPI:
             config, db_path, None, options.limit, True, options.retry_failed,
             collect, ask_model, progress=update_job,
         ))
+
+    @app.post("/api/watch", status_code=202)
+    def start_watch(options: WatchRequest):
+        if not config_path.exists() or not key_present():
+            raise HTTPException(400, "Сначала завершите настройку")
+        config = load_config(config_path)
+        event = threading.Event()
+
+        def work():
+            with mutex:
+                watch_stop["event"] = event
+            try:
+                run_watch(config, db_path, collect, ask_model, progress=update_job,
+                          stop=event, interval_seconds=options.interval_seconds)
+            finally:
+                with mutex:
+                    if watch_stop["event"] is event:
+                        watch_stop["event"] = None
+
+        return start_job(work, watch=True)
+
+    @app.post("/api/watch/stop")
+    def stop_watch():
+        with mutex:
+            event = watch_stop["event"]
+        if event is None:
+            raise HTTPException(409, "Фоновый поиск не запущен")
+        event.set()
+        return {"stopping": True}
 
     @app.post("/api/runs/{run_id}/resume-analysis", status_code=202)
     def restart_analysis(run_id: int, options: AnalysisRequest):

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react"
-import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Search, Settings2, SlidersHorizontal, Sparkles, Sun } from "lucide-react"
+import { ArrowDownUp, ArrowRight, Bookmark, CheckCircle2, ChevronDown, CircleAlert, Clock3, Download, Grid2X2, LayoutDashboard, List, LoaderCircle, Moon, Plus, Radar, Search, Settings2, SlidersHorizontal, Sparkles, Square, Sun } from "lucide-react"
 import { Button } from "./components/ui/button"
 import { ListingCards, ListingDetail, ListingTable } from "./components/Listings"
 import { Settings } from "./components/Settings"
@@ -7,8 +7,8 @@ import type { Bootstrap, Config, Job, Listing, Run } from "./types"
 
 type Page = "listings" | "favorites" | "history"
 type Filter = "all" | "interesting" | "clarify"
-const activePhases = new Set(["starting", "searching", "analyzing"])
-const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null }
+const activePhases = new Set(["starting", "searching", "analyzing", "watching"])
+const idleJob: Job = { phase: "idle", run_id: null, run: null, processed: 0, error: null, watch: false }
 
 async function request<T>(path: string, token: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(path, { ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.method && options.method !== "GET" ? { "X-Local-Token": token } : {}), ...options.headers } })
@@ -20,7 +20,7 @@ async function request<T>(path: string, token: string, options: RequestInit = {}
 }
 
 function phaseLabel(phase: string) {
-  return ({ starting: "Запускаем поиск", searching: "Ищем объявления", analyzing: "Анализируем объявления", completed: "Поиск завершён", partial: "Поиск завершён частично", failed: "Ошибка поиска", interrupted: "Поиск прерван", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
+  return ({ starting: "Запускаем поиск", searching: "Ищем объявления", analyzing: "Анализируем объявления", watching: "Следим за новыми объявлениями", completed: "Поиск завершён", partial: "Поиск завершён частично", failed: "Ошибка поиска", interrupted: "Поиск прерван", running: "Идёт поиск", idle: "Готов к поиску" } as Record<string, string>)[phase] ?? "Готов к поиску"
 }
 
 function App() {
@@ -54,6 +54,7 @@ function App() {
 
   const token = boot?.token
   const running = activePhases.has(job.phase)
+  const watching = !!job.watch
   const latestRun = (job.run?.id ?? 0) >= (runs[0]?.id ?? 0) ? job.run : runs[0]
   const viewingRun = selectedRun === null
     ? latestRun
@@ -129,6 +130,25 @@ function App() {
     } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить поиск") }
   }
 
+  async function startWatch() {
+    if (!boot) return
+    setError("")
+    setSelectedRun(null)
+    setFilter("all")
+    try {
+      await request("/api/watch", boot.token, { method: "POST", body: "{}" })
+      setJob({ ...idleJob, phase: "starting", watch: true })
+      setPage("listings")
+    } catch (err) { setError(err instanceof Error ? err.message : "Не удалось запустить фоновый поиск") }
+  }
+
+  async function stopWatch() {
+    if (!boot) return
+    try {
+      await request("/api/watch/stop", boot.token, { method: "POST" })
+    } catch (err) { setError(err instanceof Error ? err.message : "Не удалось остановить фоновый поиск") }
+  }
+
   async function continueAnalysis(run: Run, retryFailed: boolean) {
     if (!boot) return
     setError("")
@@ -189,7 +209,7 @@ function App() {
         {error && <div className="notice notice-error" role="alert"><CircleAlert size={17} />{error}<button onClick={() => setError("")} aria-label="Закрыть">×</button></div>}
         {job.error && !running && <div className="notice notice-error"><CircleAlert size={17} />{job.error}</div>}
         {page === "history" ? <><div className="page-heading"><div><div className="eyebrow">ВАША АКТИВНОСТЬ</div><h1>История поисков</h1><p>Результаты предыдущих запусков всегда под рукой.</p></div></div><div className="history-list">{runs.length === 0 ? <div className="empty-state"><Clock3 size={28} /><h3>История пока пуста</h3><p>Здесь появятся ваши запуски поиска.</p></div> : runs.map((run) => <div className="history-row" key={run.id}><div className="history-icon"><Clock3 size={18} /></div><div className="history-text"><strong>Поиск #{run.id}</strong><span>{new Date(run.started_at).toLocaleString("ru-RU")}</span></div><span className="history-status">{phaseLabel(run.status)}</span><Button variant="ghost" size="small" onClick={() => { setSelectedRun(run.id); setPage("listings"); setFilter("all") }}>Посмотреть <ArrowRight size={15} /></Button><Button asChild variant="ghost" size="icon"><a href={`/api/runs/${run.id}/export`} aria-label="Скачать CSV"><Download size={17} /></a></Button></div>)}</div></> : <>
-          <div className="page-heading"><div><div className="eyebrow">ВАШ ПЕРСОНАЛЬНЫЙ ПОИСК</div><h1>{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}<span className="heading-dot">.</span></h1><p>{page === "favorites" ? "Объявления, которые вы сохранили для себя." : "Объявления, которые заслуживают вашего внимания."}</p></div><Button onClick={() => startScan()} disabled={running || !boot?.setup_completed}>{running ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{running ? "Идёт поиск" : "Найти объявления"}</Button></div>
+          <div className="page-heading"><div><div className="eyebrow">ВАШ ПЕРСОНАЛЬНЫЙ ПОИСК</div><h1>{page === "favorites" ? "Избранное" : selectedRun ? `Поиск #${selectedRun}` : "Хорошие находки"}<span className="heading-dot">.</span></h1><p>{page === "favorites" ? "Объявления, которые вы сохранили для себя." : "Объявления, которые заслуживают вашего внимания."}</p></div><div className="heading-actions"><Button variant="outline" onClick={() => watching ? stopWatch() : startWatch()} disabled={!watching && (running || !boot?.setup_completed)}>{watching ? <Square size={15} /> : <Radar size={17} />}{watching ? "Остановить" : "Следить"}</Button><Button onClick={() => startScan()} disabled={running || !boot?.setup_completed}>{running ? <LoaderCircle size={17} className="spin" /> : <Plus size={17} />}{running ? "Идёт поиск" : "Найти объявления"}</Button></div></div>
           {page === "listings" && <div className="search-overview">
             <div className="overview-main"><div className="overview-icon"><Search size={20} /></div><div>
               <div className="overview-label">ЗАПРОС</div>

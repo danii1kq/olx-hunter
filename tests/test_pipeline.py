@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
-from threading import Event
+from threading import Barrier, Event, Thread
 
 import requests
 
@@ -10,7 +10,7 @@ from olx_hunter.cli import main
 from olx_hunter.config import Config, load_config
 from olx_hunter.listings import Listing
 from olx_hunter.olx import SearchResult
-from olx_hunter.service import resume_analysis, run_scan
+from olx_hunter.service import resume_analysis, run_scan, run_watch
 from olx_hunter.storage import connect
 
 
@@ -148,6 +148,54 @@ def test_browser_saves_second_card_while_first_is_analyzed(tmp_path):
         assert [tuple(row) for row in rows] == [("retry_requires_confirmation", 0), (None, 1)]
 
 
+def test_analysis_requests_run_concurrently(tmp_path):
+    barrier = Barrier(3, timeout=3)
+
+    def collect(config, limit, on_listing):
+        for index in range(1, 4):
+            on_listing(sample(index))
+        return SearchResult([])
+
+    def analyse(payload, model):
+        barrier.wait()
+        return good_result()
+
+    config = Config(query="ThinkPad", city="Алматы", max_price_kzt=200000,
+                    ai={"model": "test", "workers": 3})
+    _, partial, saved, *_ = run_scan(config, tmp_path / "db.sqlite3", None, None, True, False,
+                                     collect, analyse)
+    assert not partial and saved == 3
+
+
+def test_watch_reuses_one_run_and_skips_known_listings(tmp_path):
+    db_path = tmp_path / "db.sqlite3"
+    collected = []
+    second_cycle = Event()
+
+    def collect(config, limit, on_listing, known=None, cancelled=None):
+        collected.append(set(known or ()))
+        on_listing(sample(1))
+        if len(collected) > 1:
+            second_cycle.set()
+        return SearchResult([])
+
+    stop = Event()
+    worker = Thread(target=run_watch, args=(
+        pipeline_config(), db_path, collect, lambda *_: good_result(),
+    ), kwargs={"stop": stop, "interval_seconds": 0.02})
+    worker.start()
+    assert second_cycle.wait(5)
+    stop.set()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert len(collected) >= 2
+    assert collected[0] == set() and "1" in collected[1]
+    with connect(db_path) as db:
+        assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM run_items").fetchone()[0] == 1
+        assert db.execute("SELECT status FROM runs").fetchone()[0] == "completed"
+
+
 def test_authentication_failures_do_not_exhaust_card_attempts(tmp_path):
     path = tmp_path / "db.sqlite3"
 
@@ -167,4 +215,5 @@ def test_authentication_failures_do_not_exhaust_card_attempts(tmp_path):
     assert not resume_analysis(path, run_id, False, lambda *_: good_result())[0]
     with connect(path) as db:
         assert db.execute("SELECT count(*) FROM run_items WHERE result IS NOT NULL").fetchone()[0] == 2
-        assert db.execute("SELECT count(*) FROM attempts WHERE outcome='auth_rejected'").fetchone()[0] == 2
+        assert db.execute("SELECT count(*) FROM attempts WHERE outcome='auth_rejected'").fetchone()[0] >= 1
+        assert db.execute("SELECT count(*) FROM attempts WHERE outcome IN ('ambiguous', 'invalid_response')").fetchone()[0] == 0

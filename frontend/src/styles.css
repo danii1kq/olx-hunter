@@ -43,6 +43,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .eyebrow { color: #719276; margin-bottom: 10px; }
 h1 { font-size: clamp(27px, 3vw, 37px); letter-spacing: -1.55px; line-height: 1.15; margin: 0; font-weight: 750; color: #202d25; }
 .page-heading p { color: #8a978c; font-size: 13px; margin: 9px 0 0; }
+.heading-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 1px solid transparent; border-radius: 8px; font-weight: 650; white-space: nowrap; transition: background .15s, color .15s, border-color .15s; text-decoration: none; }
 .button-default { min-height: 42px; padding: 0 17px; font-size: 12px; }
 .button-small { min-height: 36px; padding: 0 12px; font-size: 11px; }

@@ -15,7 +15,7 @@ from .analysis import ask_model
 from .config import load_config
 from .olx import collect
 from .storage import connect
-from .service import prepare_database, resume_analysis, run_scan
+from .service import prepare_database, resume_analysis, run_scan, run_watch
 
 console = Console(highlight=False)
 
@@ -52,6 +52,17 @@ def resume(args):
     with connect(args.db) as db:
         show_run(db, args.run_id, only_top=True)
     return 1 if partial else 0
+
+
+def watch(args):
+    config = load_config(args.config)
+    if args.ai:
+        require_model_key()
+    prepare_database(args.db, recover=True)
+    console.print("Слежу за новыми объявлениями. Для остановки нажмите Ctrl+C.", markup=False)
+    run_watch(config, args.db, collect, ask_model, use_ai=args.ai,
+              interval_seconds=args.interval)
+    return 0
 
 
 def show_run(db, run_id, only_top=False):
@@ -132,6 +143,11 @@ def main(argv=None):
     resume_parser.add_argument("--run-id", type=int, required=True)
     resume_parser.add_argument("--retry-failed", action="store_true")
     resume_parser.set_defaults(func=resume)
+    watch_parser = sub.add_parser("watch", help="Следить за новыми объявлениями в фоне")
+    watch_parser.add_argument("--config", type=Path, default=Path("config.local.toml"))
+    watch_parser.add_argument("--interval", type=int, help="Пауза между проверками, секунды")
+    watch_parser.add_argument("--ai", action="store_true")
+    watch_parser.set_defaults(func=watch)
     history_parser = sub.add_parser("history")
     history_parser.add_argument("--run-id", type=int)
     history_parser.set_defaults(func=history)

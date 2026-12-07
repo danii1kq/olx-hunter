@@ -4,10 +4,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import inspect
 import json
 from queue import SimpleQueue
 import sys
-from threading import Event
+from threading import Event, RLock
 from time import perf_counter
 
 import requests
@@ -97,102 +98,114 @@ def _set_item(db, run_id, listing_id, reason, *, result=None, included=False, ke
     """, (reason, result, included, keep_payload, run_id, listing_id))
 
 
-def _process_analysis(db, run_id, config, listing_ids, analyser, retry_failed, cancelled=None):
-    used = 0
-    model_seconds = 0.0
-    paused = None
-    pause_until = None
-    for listing_id in listing_ids:
-        if cancelled and cancelled.is_set():
-            break
-        if paused:
-            continue
-        item = db.execute(
-            "SELECT analysis_input FROM run_items WHERE run_id=? AND listing_id=?",
-            (run_id, listing_id),
-        ).fetchone()
-        if item["analysis_input"] is None:
-            continue
-        payload = json.loads(item["analysis_input"])
-        key = cache_key(payload, config.ai.model)
-        cached = db.execute("SELECT result FROM analyses WHERE cache_key=?", (key,)).fetchone()
-        if cached:
-            with db:
-                result = cached["result"]
-                _set_item(db, run_id, listing_id, None, result=result,
-                          included=_included(result, config), keep_payload=False)
-            continue
+def _process_analysis(db_path, run_id, config, listing_ids, analyser, retry_failed, cancelled=None):
+    lock = RLock()
+    pause = Event()
+    state = {"used": 0, "message": None, "until": None, "model_seconds": 0.0}
 
-        previous = db.execute("""
-            SELECT count(*) AS total, count(CASE WHEN outcome='failed' THEN 1 END) AS legacy
-            FROM attempts WHERE cache_key=? AND outcome IN ('reserved','ambiguous','invalid_response','failed')
-        """, (key,)).fetchone()
-        total, legacy = previous["total"], previous["legacy"]
-        if total >= 2 and total != legacy:
-            with db:
-                _set_item(db, run_id, listing_id, "retry_limit", keep_payload=False)
-            continue
-        if total and not retry_failed:
-            with db:
-                _set_item(db, run_id, listing_id, "retry_requires_confirmation")
-            continue
+    def set_pause(message, until=None):
+        with lock:
+            if state["message"] is None:
+                state["message"] = message
+                state["until"] = until
+            pause.set()
 
-        attempt = None
-        if used < config.ai.max_per_run:
-            attempt = reserve_attempt(db, run_id, listing_id, key, config.ai.max_per_day)
-        if attempt is None:
-            if used >= config.ai.max_per_run:
-                paused = "Достигнут лимит текущей сессии анализа."
-            else:
-                paused = "Достигнут суточный лимит запросов к модели."
-                tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
-                pause_until = datetime.combine(tomorrow, datetime.min.time(), timezone.utc).isoformat()
-            continue
+    def process(listing_id):
+        if cancelled and cancelled.is_set() or pause.is_set():
+            return
+        with connect(db_path) as db:
+            item = db.execute(
+                "SELECT analysis_input FROM run_items WHERE run_id=? AND listing_id=?",
+                (run_id, listing_id),
+            ).fetchone()
+            if item is None or item["analysis_input"] is None:
+                return
+            payload = json.loads(item["analysis_input"])
+            key = cache_key(payload, config.ai.model)
+            cached = db.execute("SELECT result FROM analyses WHERE cache_key=?", (key,)).fetchone()
+            if cached:
+                with db:
+                    result = cached["result"]
+                    _set_item(db, run_id, listing_id, None, result=result,
+                              included=_included(result, config), keep_payload=False)
+                return
 
-        used += 1
-        result = None
-        start = perf_counter()
-        try:
-            result = analyser(payload, config.ai.model).model_dump_json()
-            outcome, reason = "success", None
-        except requests.HTTPError as exc:
-            status = exc.response.status_code if exc.response is not None else 0
-            if status in (401, 403):
-                paused = "Модель отклонила ключ или доступ. Проверьте настройки."
-                outcome, reason = "auth_rejected", "analysis_pending"
-            elif status == 429:
-                paused = "Сервис модели ограничил запросы. Продолжите анализ после паузы."
-                pause_until = retry_at(exc.response.headers)
-                outcome, reason = "rate_limited", "analysis_pending"
-            else:
-                paused = "Ошибка сервиса модели. Для текущей карточки нужен явный повтор."
+            previous = db.execute("""
+                SELECT count(*) AS total, count(CASE WHEN outcome='failed' THEN 1 END) AS legacy
+                FROM attempts WHERE cache_key=? AND outcome IN ('reserved','ambiguous','invalid_response','failed')
+            """, (key,)).fetchone()
+            total, legacy = previous["total"], previous["legacy"]
+            if total >= 2 and total != legacy:
+                with db:
+                    _set_item(db, run_id, listing_id, "retry_limit", keep_payload=False)
+                return
+            if total and not retry_failed:
+                with db:
+                    _set_item(db, run_id, listing_id, "retry_requires_confirmation")
+                return
+
+            with lock:
+                if pause.is_set():
+                    return
+                if state["used"] >= config.ai.max_per_run:
+                    set_pause("Достигнут лимит текущей сессии анализа.")
+                    return
+                attempt = reserve_attempt(db, run_id, listing_id, key, config.ai.max_per_day)
+                if attempt is None:
+                    tomorrow = datetime.now(timezone.utc).date() + timedelta(days=1)
+                    set_pause("Достигнут суточный лимит запросов к модели.",
+                              datetime.combine(tomorrow, datetime.min.time(), timezone.utc).isoformat())
+                    return
+                state["used"] += 1
+
+            result = None
+            start = perf_counter()
+            try:
+                result = analyser(payload, config.ai.model).model_dump_json()
+                outcome, reason = "success", None
+            except requests.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else 0
+                if status in (401, 403):
+                    set_pause("Модель отклонила ключ или доступ. Проверьте настройки.")
+                    outcome, reason = "auth_rejected", "analysis_pending"
+                elif status == 429:
+                    set_pause("Сервис модели ограничил запросы. Продолжите анализ после паузы.",
+                              retry_at(exc.response.headers))
+                    outcome, reason = "rate_limited", "analysis_pending"
+                else:
+                    set_pause("Ошибка сервиса модели. Для текущей карточки нужен явный повтор.")
+                    outcome, reason = "ambiguous", "retry_requires_confirmation"
+            except (requests.ConnectionError, requests.Timeout):
+                set_pause("Связь с моделью прервалась. Для текущей карточки нужен явный повтор.")
                 outcome, reason = "ambiguous", "retry_requires_confirmation"
-        except (requests.ConnectionError, requests.Timeout):
-            paused = "Связь с моделью прервалась. Для текущей карточки нужен явный повтор."
-            outcome, reason = "ambiguous", "retry_requires_confirmation"
-        except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, AttributeError):
-            outcome, reason = "invalid_response", "retry_requires_confirmation"
-        finally:
-            model_seconds += perf_counter() - start
+            except (requests.RequestException, ValueError, KeyError, IndexError, TypeError, AttributeError):
+                outcome, reason = "invalid_response", "retry_requires_confirmation"
+            finally:
+                with lock:
+                    state["model_seconds"] += perf_counter() - start
 
-        if outcome in {"ambiguous", "invalid_response"} and total:
-            reason = "retry_limit"
-        with db:
-            db.execute("UPDATE attempts SET outcome=? WHERE id=?", (outcome, attempt))
-            if result:
-                db.execute("INSERT INTO analyses VALUES(?,?) ON CONFLICT DO NOTHING", (key, result))
-            _set_item(db, run_id, listing_id, reason, result=result,
-                      included=bool(result and _included(result, config)),
-                      keep_payload=not result and reason != "retry_limit")
-            if paused:
-                db.execute("UPDATE runs SET analysis_error=?, analysis_retry_at=? WHERE id=?",
-                           (paused, pause_until, run_id))
-    return paused, pause_until, model_seconds
+            if outcome in {"ambiguous", "invalid_response"} and total:
+                reason = "retry_limit"
+            with lock:
+                message, until = state["message"], state["until"]
+            with db:
+                db.execute("UPDATE attempts SET outcome=? WHERE id=?", (outcome, attempt))
+                if result:
+                    db.execute("INSERT INTO analyses VALUES(?,?) ON CONFLICT DO NOTHING", (key, result))
+                _set_item(db, run_id, listing_id, reason, result=result,
+                          included=bool(result and _included(result, config)),
+                          keep_payload=not result and reason != "retry_limit")
+                if message:
+                    db.execute("UPDATE runs SET analysis_error=?, analysis_retry_at=? WHERE id=?",
+                               (message, until, run_id))
+
+    with ThreadPoolExecutor(max_workers=max(1, config.ai.workers)) as executor:
+        list(executor.map(process, listing_ids))
+    return state["message"], state["until"], state["model_seconds"]
 
 
 def _analysis_worker(path, run_id, config, listing_ids, analyser, retry_failed, cancelled):
-    with connect(path) as db:
-        return _process_analysis(db, run_id, config, listing_ids, analyser, retry_failed, cancelled)
+    return _process_analysis(path, run_id, config, listing_ids, analyser, retry_failed, cancelled)
 
 
 def _finish_run(db, run_id, outcome, metrics):
@@ -214,20 +227,34 @@ def _finish_run(db, run_id, outcome, metrics):
     return partial, row["collection_error"] or message
 
 
-def run_scan(config, db_path, input_path, limit, use_ai, retry_failed, collector, analyser, progress=None):
+def run_scan(config, db_path, input_path, limit, use_ai, retry_failed, collector, analyser,
+             progress=None, *, run_id=None, keep_open=False, stop=None, skip_known=False):
     progress = progress or (lambda **_: None)
     with scan_lock(db_path.parent / "scan.lock"):
         initialize(db_path)
         with connect(db_path) as db:
-            recover_runs(db)
-            run_id = start_run(db, config)
+            recover_runs(db, keep_id=run_id)
+            if run_id is None:
+                run_id = start_run(db, config)
+            elif db.execute("SELECT 1 FROM runs WHERE id=?", (run_id,)).fetchone() is None:
+                raise ValueError("Запуск не найден")
+            else:
+                with db:
+                    db.execute("""UPDATE runs SET status='running', collection_error=NULL,
+                        analysis_error=NULL, analysis_retry_at=NULL WHERE id=?""", (run_id,))
             started_at = datetime.now(timezone.utc)
             started = perf_counter()
             progress(run_id=run_id, phase="searching")
             queue = SimpleQueue()
-            cancelled = Event()
+            cancelled = stop or Event()
             processed = 0
             metrics = {}
+            known = set()
+            if skip_known:
+                known = {row[0] for row in db.execute("""
+                    SELECT DISTINCT l.olx_id FROM listings l JOIN run_items i ON i.listing_id=l.id
+                    WHERE i.result IS NOT NULL AND l.olx_id IS NOT NULL
+                """)}
 
             def store(listing, source_reason=None):
                 nonlocal processed
@@ -255,6 +282,11 @@ def run_scan(config, db_path, input_path, limit, use_ai, retry_failed, collector
                     if payload is not None:
                         queue.put(listing_id)
 
+            if use_ai:
+                for row in db.execute("""SELECT listing_id FROM run_items
+                        WHERE run_id=? AND analysis_input IS NOT NULL ORDER BY rowid""", (run_id,)):
+                    queue.put(row[0])
+
             try:
                 with ThreadPoolExecutor(max_workers=1) as executor:
                     if use_ai:
@@ -270,14 +302,26 @@ def run_scan(config, db_path, input_path, limit, use_ai, retry_failed, collector
                             source_error = None
                             limited = False
                         else:
-                            source = collector(config, limit, on_listing=store)
+                            kwargs = {"on_listing": store}
+                            parameters = inspect.signature(collector).parameters
+                            if "known" in parameters:
+                                kwargs["known"] = known
+                            if "cancelled" in parameters:
+                                kwargs["cancelled"] = cancelled
+                            source = collector(config, limit, **kwargs)
                             errors, source_error, limited = source.errors, source.error, source.limited
                         metrics["collection_seconds"] = round(perf_counter() - started, 3)
                         if errors and not source_error:
                             source_error = f"Не удалось обработать карточек или страниц: {errors}."
                         with db:
-                            db.execute("UPDATE runs SET collection_finished=?, collection_error=? WHERE id=?",
-                                       (not source_error and not limited, source_error, run_id))
+                            if keep_open:
+                                db.execute("""UPDATE runs SET
+                                    collection_finished=CASE WHEN ? THEN 1 ELSE collection_finished END,
+                                    collection_error=? WHERE id=?""",
+                                    (not source_error and not limited, source_error, run_id))
+                            else:
+                                db.execute("UPDATE runs SET collection_finished=?, collection_error=? WHERE id=?",
+                                           (not source_error and not limited, source_error, run_id))
                         progress(phase="analyzing" if use_ai else "searching")
                     except BaseException:
                         cancelled.set()
@@ -286,11 +330,42 @@ def run_scan(config, db_path, input_path, limit, use_ai, retry_failed, collector
                         queue.put(None)
                     outcome = future.result() if use_ai else (None, None, 0.0)
                 partial, message = _finish_run(db, run_id, outcome, metrics)
+                if keep_open:
+                    with db:
+                        db.execute("UPDATE runs SET status='watching' WHERE id=?", (run_id,))
             except BaseException:
                 recover_runs(db)
                 raise
-    progress(phase="partial" if partial else "completed", metrics=metrics)
+    if keep_open:
+        progress(phase="watching", metrics=metrics)
+    else:
+        progress(phase="partial" if partial else "completed", metrics=metrics)
     return run_id, partial, processed, errors, message
+
+
+def run_watch(config, db_path, collector, analyser, use_ai=True, progress=None, *,
+              stop=None, interval_seconds=None):
+    progress = progress or (lambda **_: None)
+    stop = stop or Event()
+    interval = interval_seconds or config.watch_interval_seconds
+    run_id = None
+    try:
+        while not stop.is_set():
+            try:
+                run_id, *_ = run_scan(
+                    config, db_path, None, None, use_ai, False, collector, analyser,
+                    progress=progress, run_id=run_id, keep_open=True, stop=stop, skip_known=True,
+                )
+            except ScanBusy:
+                progress(phase="watching", run_id=run_id, error="Уже выполняется другое сканирование.")
+            if stop.wait(interval):
+                break
+    finally:
+        if run_id is not None:
+            with connect(db_path) as db, db:
+                db.execute("""UPDATE runs SET status='completed'
+                    WHERE id=? AND status IN ('watching', 'running', 'partial')""", (run_id,))
+        progress(phase="completed", run_id=run_id, watch=False)
 
 
 def resume_analysis(db_path, run_id, retry_failed, analyser, progress=None):
@@ -313,7 +388,7 @@ def resume_analysis(db_path, run_id, retry_failed, analyser, progress=None):
                        (run_id,))
         progress(run_id=run_id, phase="analyzing")
         try:
-            outcome = _process_analysis(db, run_id, config, ids, analyser, retry_failed)
+            outcome = _process_analysis(db_path, run_id, config, ids, analyser, retry_failed)
             metrics = {}
             partial, message = _finish_run(db, run_id, outcome, metrics)
         except BaseException:

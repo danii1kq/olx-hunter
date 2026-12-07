@@ -37,9 +37,10 @@ BASE_SCHEMA = (
 
 @contextmanager
 def connect(path: Path):
-    with closing(sqlite3.connect(path, timeout=3)) as db:
+    with closing(sqlite3.connect(path, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA busy_timeout=15000")
         yield db
 
 
@@ -98,15 +99,16 @@ def timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def recover_runs(db):
+def recover_runs(db, keep_id=None):
+    condition = " AND id!=?" if keep_id is not None else ""
     with db:
-        db.execute("""
+        db.execute(f"""
             UPDATE runs SET status='interrupted',
                 collection_error=CASE WHEN collection_finished=0
                     THEN coalesce(collection_error, 'Сбор объявлений был прерван.')
                     ELSE collection_error END
-            WHERE status='running'
-        """)
+            WHERE status IN ('running', 'watching'){condition}
+        """, (keep_id,) if keep_id is not None else ())
 
 
 def start_run(db, config):
